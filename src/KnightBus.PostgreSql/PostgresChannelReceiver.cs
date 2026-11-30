@@ -8,7 +8,7 @@ namespace KnightBus.PostgreSql;
 public class PostgresChannelReceiver<T> : IChannelReceiver
     where T : class, IPostgresCommand
 {
-    private PostgresQueueClient<T> _queueClient = null!;
+    private IPostgresQueueClient<T> _queueClient = null!;
     private readonly NpgsqlDataSource _npgsqlDataSource;
     private readonly IMessageProcessor _processor;
     private readonly IHostConfiguration _hostConfiguration;
@@ -37,7 +37,12 @@ public class PostgresChannelReceiver<T> : IChannelReceiver
         CancellationToken cancellationToken
     )
     {
-        _queueClient = new PostgresQueueClient<T>(_npgsqlDataSource, _serializer);
+        _queueClient = PostgresQueueClientFactory.Create<T>(
+            _postgresConfiguration.StorageLayout,
+            _npgsqlDataSource,
+            _serializer,
+            null
+        );
         var pump = new PostgresMessagePump<T>(
             Settings,
             null,

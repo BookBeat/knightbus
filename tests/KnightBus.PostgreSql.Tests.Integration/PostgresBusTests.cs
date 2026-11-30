@@ -672,6 +672,8 @@ public class TestPreProcessor : IMessagePreProcessor
         {
             TestCommand command => command.MessageBody,
             BusTestEvent busEvent => busEvent.Value,
+            SharedTables.SharedCommand command => command.Value,
+            SharedTables.SharedEvent sharedEvent => sharedEvent.Value,
             _ => "unknown",
         };
 

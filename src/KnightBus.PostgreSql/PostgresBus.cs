@@ -31,6 +31,7 @@ public class PostgresBus : IPostgresBus
     private readonly NpgsqlDataSource _npgsqlDataSource;
     private readonly IMessageSerializer _serializer;
     private readonly IEnumerable<IMessagePreProcessor> _messagePreProcessors;
+    private readonly PostgresStorageLayout _layout;
 
     public PostgresBus(
         [FromKeyedServices(NpgsqlDataSourceContainerKey)] NpgsqlDataSource npgsqlDataSource,
@@ -41,6 +42,7 @@ public class PostgresBus : IPostgresBus
         _npgsqlDataSource = npgsqlDataSource;
         _serializer = postgresConfiguration.MessageSerializer;
         _messagePreProcessors = messagePreProcessors;
+        _layout = postgresConfiguration.StorageLayout;
     }
 
     public Task SendAsync<T>(T message, CancellationToken ct)
@@ -93,6 +95,26 @@ public class PostgresBus : IPostgresBus
             .OpenConnectionAsync(ct)
             .ConfigureAwait(false);
 
+        switch (_layout)
+        {
+            case PostgresStorageLayout.SharedTables:
+                if (
+                    !await PostgresSharedTablesSender
+                        .TrySendAsync(connection, queueName, rows, delay ?? TimeSpan.Zero, ct)
+                        .ConfigureAwait(false)
+                )
+                    throw new PostgresQueueNotFoundException(null, queueName);
+                return;
+            case PostgresStorageLayout.Migrating:
+                //A queue whose receivers have not moved yet is only registered in the old layout
+                if (
+                    await TrySendSharedAsync(connection, queueName, rows, delay, ct)
+                        .ConfigureAwait(false)
+                )
+                    return;
+                break;
+        }
+
         if (rows.Count < 50)
         {
             await BatchInsert(connection, queueName, rows, delay, ct).ConfigureAwait(false);
@@ -100,6 +122,27 @@ public class PostgresBus : IPostgresBus
         }
 
         await BatchCopy(connection, queueName, rows, delay, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<bool> TrySendSharedAsync(
+        NpgsqlConnection connection,
+        string queueName,
+        List<(byte[] Message, byte[]? Properties)> rows,
+        TimeSpan? delay,
+        CancellationToken ct
+    )
+    {
+        try
+        {
+            return await PostgresSharedTablesSender
+                .TrySendAsync(connection, queueName, rows, delay ?? TimeSpan.Zero, ct)
+                .ConfigureAwait(false);
+        }
+        catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.UndefinedTable)
+        {
+            //No receiver has created the shared tables yet
+            return false;
+        }
     }
 
     private static async Task BatchInsert(
@@ -181,6 +224,22 @@ public class PostgresBus : IPostgresBus
     {
         var topicName = AutoMessageMapper.GetQueueName<T>();
         var rows = await SerializeMessagesAsync(messages, ct).ConfigureAwait(false);
+
+        if (_layout != PostgresStorageLayout.TablePerQueue)
+        {
+            await using var sharedConnection = await _npgsqlDataSource
+                .OpenConnectionAsync(ct)
+                .ConfigureAwait(false);
+            if (_layout == PostgresStorageLayout.SharedTables)
+                await PostgresSharedTablesSender
+                    .PublishAsync(sharedConnection, null, topicName, rows, ct)
+                    .ConfigureAwait(false);
+            else
+                await PublishMigratingAsync(sharedConnection, topicName, rows, ct)
+                    .ConfigureAwait(false);
+            return;
+        }
+
         var serialized = new byte[rows.Count][];
         var properties = new byte[]?[rows.Count];
         for (var i = 0; i < rows.Count; i++)
@@ -206,6 +265,112 @@ public class PostgresBus : IPostgresBus
             await ExecutePublish(connection, topicName, serialized, properties, ct)
                 .ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Publishes to the subscriptions registered in the shared tables there, and to the remaining
+    /// subscriptions of the old layout in their own tables, in one transaction
+    /// </summary>
+    private static async Task PublishMigratingAsync(
+        NpgsqlConnection connection,
+        string topicName,
+        List<(byte[] Message, byte[]? Properties)> rows,
+        CancellationToken ct
+    )
+    {
+        var topic = PostgresQueueName.Create(topicName);
+        await using var transaction = await connection
+            .BeginTransactionAsync(ct)
+            .ConfigureAwait(false);
+
+        bool sharedExists;
+        bool tablePerQueueExists;
+        await using (
+            var exists = new NpgsqlCommand(
+                $"SELECT to_regclass('{PostgresSharedTables.DeliveriesTable}') IS NOT NULL, to_regclass($1) IS NOT NULL",
+                connection,
+                transaction
+            )
+        )
+        {
+            exists.Parameters.Add(
+                new NpgsqlParameter<string> { TypedValue = $"{SchemaName}.{TopicPrefix}_{topic}" }
+            );
+            await using var reader = await exists.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            await reader.ReadAsync(ct).ConfigureAwait(false);
+            sharedExists = reader.GetBoolean(0);
+            tablePerQueueExists = reader.GetBoolean(1);
+        }
+
+        if (sharedExists)
+            await PostgresSharedTablesSender
+                .PublishAsync(connection, transaction, topicName, rows, ct)
+                .ConfigureAwait(false);
+
+        if (tablePerQueueExists)
+        {
+            var subscriptions = new List<PostgresQueueName>();
+            await using (
+                var select = new NpgsqlCommand(
+                    sharedExists
+                        ? $"""
+                        SELECT subscription_name FROM {SchemaName}.{TopicPrefix}_{topic} t
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM {PostgresSharedTables.QueuesTable} q
+                            WHERE q.kind = '{PostgresSharedTables.SubscriptionKind}'
+                                AND q.topic = ($1)
+                                AND q.name = t.subscription_name
+                        );
+                        """
+                        : $"SELECT subscription_name FROM {SchemaName}.{TopicPrefix}_{topic};",
+                    connection,
+                    transaction
+                )
+            )
+            {
+                if (sharedExists)
+                    select.Parameters.Add(new NpgsqlParameter<string> { TypedValue = topic.Value });
+                await using var reader = await select.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    //Names are read back from the database, so anything KnightBus could not
+                    //have created is skipped rather than interpolated into SQL
+                    if (PostgresQueueName.TryCreate(reader.GetString(0), out var subscription))
+                        subscriptions.Add(subscription);
+                }
+            }
+
+            var serialized = rows.Select(r => r.Message).ToArray();
+            var properties = rows.Select(r => r.Properties).ToArray();
+            foreach (var subscription in subscriptions)
+            {
+                await using var insert = new NpgsqlCommand(
+                    $"""
+                    INSERT INTO {SchemaName}.{SubscriptionPrefix}_{topic}_{subscription} (visibility_timeout, message, properties)
+                    SELECT now(), m, p FROM unnest($1::jsonb[], $2::jsonb[]) AS u(m, p);
+                    """,
+                    connection,
+                    transaction
+                );
+                insert.Parameters.Add(
+                    new NpgsqlParameter
+                    {
+                        Value = serialized,
+                        NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Jsonb,
+                    }
+                );
+                insert.Parameters.Add(
+                    new NpgsqlParameter
+                    {
+                        Value = properties,
+                        NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Jsonb,
+                    }
+                );
+                await insert.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+        }
+
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
     }
 
     private static async Task ExecutePublish(

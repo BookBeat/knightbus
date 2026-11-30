@@ -9,7 +9,7 @@ public class PostgresMessagePump<T> : GenericMessagePump<PostgresMessage<T>, IMe
     where T : class, IMessage
 {
     private readonly IEventSubscription? _subscription;
-    private readonly PostgresBaseClient<T> _queueClient;
+    private readonly IPostgresQueueClient<T> _queueClient;
     private readonly NpgsqlDataSource _npgsqlDataSource;
     private readonly IPostgresConfiguration _postgresConfiguration;
 
@@ -17,6 +17,23 @@ public class PostgresMessagePump<T> : GenericMessagePump<PostgresMessage<T>, IMe
         IProcessingSettings settings,
         IEventSubscription? subscription,
         PostgresBaseClient<T> queueClient,
+        NpgsqlDataSource npgsqlDataSource,
+        IPostgresConfiguration postgresConfiguration,
+        ILogger log
+    )
+        : this(
+            settings,
+            subscription,
+            (IPostgresQueueClient<T>)queueClient,
+            npgsqlDataSource,
+            postgresConfiguration,
+            log
+        ) { }
+
+    public PostgresMessagePump(
+        IProcessingSettings settings,
+        IEventSubscription? subscription,
+        IPostgresQueueClient<T> queueClient,
         NpgsqlDataSource npgsqlDataSource,
         IPostgresConfiguration postgresConfiguration,
         ILogger log
@@ -43,26 +60,39 @@ public class PostgresMessagePump<T> : GenericMessagePump<PostgresMessage<T>, IMe
 
     protected override async Task CreateChannel(Type messageType)
     {
-        if (_subscription is null)
+        var name = PostgresQueueName.Create(AutoMessageMapper.GetQueueName(messageType));
+        var subscription = _subscription is null
+            ? (PostgresQueueName?)null
+            : PostgresQueueName.Create(_subscription.Name);
+        var layout = _postgresConfiguration.StorageLayout;
+
+        //While migrating, the old layout is kept for senders that have not moved yet
+        if (layout != PostgresStorageLayout.SharedTables)
         {
-            await QueueInitializer.InitQueue(
-                PostgresQueueName.Create(AutoMessageMapper.GetQueueName(messageType)),
-                _npgsqlDataSource
-            );
+            if (subscription is null)
+                await QueueInitializer.InitQueue(name, _npgsqlDataSource).ConfigureAwait(false);
+            else
+                await QueueInitializer
+                    .InitSubscription(name, subscription.Value, _npgsqlDataSource)
+                    .ConfigureAwait(false);
         }
-        else
+
+        if (layout != PostgresStorageLayout.TablePerQueue)
         {
-            await QueueInitializer.InitSubscription(
-                PostgresQueueName.Create(AutoMessageMapper.GetQueueName(messageType)),
-                PostgresQueueName.Create(_subscription.Name),
-                _npgsqlDataSource
-            );
+            if (subscription is null)
+                await PostgresSharedTables.InitQueue(name, _npgsqlDataSource).ConfigureAwait(false);
+            else
+                await PostgresSharedTables
+                    .InitSubscription(name, subscription.Value, _npgsqlDataSource)
+                    .ConfigureAwait(false);
         }
     }
 
     protected override bool ShouldCreateChannel(Exception e)
     {
-        return e is PostgresException { SqlState: PostgresErrorCodes.UndefinedTable };
+        return e
+            is PostgresException { SqlState: PostgresErrorCodes.UndefinedTable }
+                or PostgresQueueNotFoundException;
     }
 
     protected override Task CleanupResources()
