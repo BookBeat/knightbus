@@ -244,7 +244,7 @@ services.AddServiceBusManagement(connectionString);
 ```
 
 This is also the only transport supporting `PeekScheduled` (inspecting deferred messages before
-delivery) and `CancelScheduledMessage` through the management API.
+delivery), `ScheduleMessages` and `CancelScheduledMessage` through the management API.
 
 ## Attachments
 

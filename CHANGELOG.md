@@ -1,5 +1,20 @@
 # CHANGELOG
 
+# 2026-11-30
+
+### Schedule messages through the management API
+`IQueueMessageSender` could cancel a scheduled message but not schedule one, so a tool built on the
+management API had to reach for the Service Bus SDK to send a message for later delivery.
+`ScheduleMessages` schedules raw JSON messages for a given time and returns their sequence numbers,
+which `CancelScheduledMessage` takes.
+
+### KnightBus.Core.Management 19.2.0
+* Added `ScheduleMessages` to `IQueueMessageSender`. The interface member has a default
+  implementation that throws `NotSupportedException`, so existing senders keep compiling
+### KnightBus.Azure.ServiceBus.Management 5.2.0
+* `ServiceBusQueueManager` implements `ScheduleMessages`, sending each body as `application/json` like
+  `SendMessages`
+
 # 2026-11-16
 
 ### Forward subscriptions to queues on Azure Service Bus

@@ -156,12 +156,17 @@ a tool:
 ```csharp
 await sender.SendMessage("order-placed", """{"OrderId":"1"}""", ct);
 await sender.SendMessages("order-placed", jsonBodies, ct);
-await sender.CancelScheduledMessage("order-placed", sequenceNumber, ct);
+IReadOnlyList<long> sequenceNumbers =
+    await sender.ScheduleMessages("order-placed", jsonBodies, deliverAt, ct);
+await sender.CancelScheduledMessage("order-placed", sequenceNumbers[0], ct);
 ```
 
+`ScheduleMessages` returns one sequence number per body, in order; it is what
+`CancelScheduledMessage` takes.
+
 Only **Service Bus and PostgreSQL** register an `IQueueMessageSender`; injecting it with only Storage
-Queues or Redis registered fails. `CancelScheduledMessage` is Service Bus only and throws
-`NotSupportedException` on PostgreSQL. As with `IQueueManager`, registering two transports makes a
+Queues or Redis registered fails. `ScheduleMessages` and `CancelScheduledMessage` are Service Bus
+only and throw `NotSupportedException` on PostgreSQL. As with `IQueueManager`, registering two transports makes a
 single-instance resolution ambiguous — inject `IEnumerable<IQueueMessageSender>` or the concrete
 manager.
 
@@ -196,7 +201,7 @@ concrete `Dictionary<string, string>`, hence the copy.
 | `MoveDeadLetters` | ✅ | ✅ | ✅ | ✅ |
 | `Delete` | ✅ | ✅ | ✅ | ✅ |
 | `IQueueMessageSender` | ✅ | — | ✅ | — |
-| `CancelScheduledMessage` | ✅ | — | — | — |
+| `ScheduleMessages` / `CancelScheduledMessage` | ✅ | — | — | — |
 | Topics and subscriptions | ✅ | n/a | ✅ | n/a |
 
 Topic managers are metadata-only: `List` and `Get` enumerate subscriptions, and the message

@@ -231,6 +231,26 @@ public class ServiceBusQueueManager : IQueueManager, IQueueMessageSender, IAsync
         );
     }
 
+    public async Task<IReadOnlyList<long>> ScheduleMessages(
+        string path,
+        IEnumerable<string> jsonBodies,
+        DateTimeOffset scheduledEnqueueTime,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var sender = _client.CreateSender(path);
+        return await sender
+            .ScheduleMessagesAsync(
+                jsonBodies.Select(x => new ServiceBusMessage(x)
+                {
+                    ContentType = "application/json",
+                }),
+                scheduledEnqueueTime,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+    }
+
     public async Task CancelScheduledMessage(
         string path,
         long sequenceNumber,

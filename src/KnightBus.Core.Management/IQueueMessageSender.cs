@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -15,6 +16,22 @@ public interface IQueueMessageSender
         IEnumerable<string> jsonBodies,
         CancellationToken cancellationToken
     );
+
+    /// <summary>
+    /// Schedules one message per body for delivery at <paramref name="scheduledEnqueueTime"/> and
+    /// returns their sequence numbers in body order. Pass a sequence number to
+    /// <see cref="CancelScheduledMessage"/> to cancel its message.
+    /// </summary>
+    /// <remarks>
+    /// ScheduleMessages is only supported by Azure Service Bus. The default implementation throws
+    /// <see cref="NotSupportedException"/>.
+    /// </remarks>
+    Task<IReadOnlyList<long>> ScheduleMessages(
+        string path,
+        IEnumerable<string> jsonBodies,
+        DateTimeOffset scheduledEnqueueTime,
+        CancellationToken cancellationToken
+    ) => throw new NotSupportedException($"{GetType().Name} does not support scheduling messages.");
 
     /// <summary>
     /// Cancels a scheduled message identified by its sequence number in the specified entity path.
