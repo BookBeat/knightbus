@@ -8,7 +8,7 @@ namespace KnightBus.PostgreSql;
 public class PostgresSubscriptionChannelReceiver<T> : IChannelReceiver
     where T : class, IPostgresEvent
 {
-    private PostgresSubscriptionClient<T> _queueClient = null!;
+    private IPostgresQueueClient<T> _queueClient = null!;
     private readonly NpgsqlDataSource _npgsqlDataSource;
     private readonly IMessageProcessor _processor;
     private readonly IEventSubscription _subscription;
@@ -40,7 +40,8 @@ public class PostgresSubscriptionChannelReceiver<T> : IChannelReceiver
         CancellationToken cancellationToken
     )
     {
-        _queueClient = new PostgresSubscriptionClient<T>(
+        _queueClient = PostgresQueueClientFactory.Create<T>(
+            _postgresConfiguration.StorageLayout,
             _npgsqlDataSource,
             _serializer,
             _subscription

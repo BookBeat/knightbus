@@ -6,11 +6,20 @@ namespace KnightBus.PostgreSql;
 public class PostgresMessageStateHandler<T> : IMessageStateHandler<T>, IMessageLockHandler<T>
     where T : class, IMessage
 {
-    private readonly PostgresBaseClient<T> _queueClient;
+    private readonly IPostgresQueueClient<T> _queueClient;
     private readonly PostgresMessage<T> _message;
 
     public PostgresMessageStateHandler(
         PostgresBaseClient<T> queueClient,
+        PostgresMessage<T> message,
+        int deadLetterDeliveryLimit,
+        IDependencyInjection messageScope
+    )
+        : this((IPostgresQueueClient<T>)queueClient, message, deadLetterDeliveryLimit, messageScope)
+    { }
+
+    public PostgresMessageStateHandler(
+        IPostgresQueueClient<T> queueClient,
         PostgresMessage<T> message,
         int deadLetterDeliveryLimit,
         IDependencyInjection messageScope

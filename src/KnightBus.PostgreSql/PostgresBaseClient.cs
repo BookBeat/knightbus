@@ -6,7 +6,7 @@ using static KnightBus.PostgreSql.PostgresConstants;
 
 namespace KnightBus.PostgreSql;
 
-public class PostgresBaseClient<T>
+public class PostgresBaseClient<T> : IPostgresQueueClient<T>
     where T : class, IMessage
 {
     private readonly NpgsqlDataSource _npgsqlDataSource;

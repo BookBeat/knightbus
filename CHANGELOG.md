@@ -1,5 +1,37 @@
 # CHANGELOG
 
+# 2026-11-30
+
+### Shared tables for PostgreSQL
+The PostgreSQL transport created a table per queue, subscription and dead letter queue, named after
+it. PostgreSQL cuts identifiers off at 63 bytes, so subscriptions with long names could end up sharing
+a table, and hundreds of small, constantly churned tables were left to autovacuum's default
+thresholds. A new storage layout keeps every queue in three shared tables, and a migration path moves
+running systems over without downtime; see
+[Storage layout](https://bookbeat.github.io/knightbus/transports/postgresql/#storage-layout).
+
+### KnightBus.PostgreSql 6.1.0
+* Added `PostgresStorageLayout` and `StorageLayout` on `PostgresConfiguration` and
+  `IPostgresConfiguration`, defaulting to `TablePerQueue`. The interface member has a default
+  implementation
+* `SharedTables` stores queues in `knightbus.queues`, `knightbus.messages` and `knightbus.deliveries`.
+  Names have no length limit, events are stored once per publish, and the tables carry autovacuum
+  settings for queue churn. Sending to a queue that does not exist throws
+  `PostgresQueueNotFoundException`
+* `Migrating` registers receivers in both layouts and reads both; senders write to the shared tables
+  once the receiving queue or subscription is registered there
+* Added `PostgresStorageMigrator`, which moves messages and dead letters to the shared tables and can
+  drop the emptied tables
+* Added `IPostgresQueueClient<T>`, implemented by `PostgresBaseClient<T>`, the new
+  `PostgresSharedQueueClient<T>` and `PostgresSharedSubscriptionClient<T>`, and
+  `PostgresMigratingQueueClient<T>`. `PostgresMessagePump<T>` and `PostgresMessageStateHandler<T>`
+  gained constructors that take it
+### KnightBus.PostgreSql.Management 6.1.0
+* Follows the configured `StorageLayout`; `Migrating` manages the shared tables
+* Added `VacuumAsync` and `DeleteOrphanedMessagesAsync` to `PostgresManagementClient`
+* `ListTopics` matched every table starting with `t` because `_` is a `LIKE` wildcard; it now only
+  matches `t_` tables
+
 # 2026-11-16
 
 ### Forward subscriptions to queues on Azure Service Bus

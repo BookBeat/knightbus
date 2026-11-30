@@ -12,6 +12,9 @@ public class PostgresManagementClient
     private readonly NpgsqlDataSource _npgsqlDataSource;
     private readonly IMessageSerializer _serializer;
 
+    //Set unless the layout is TablePerQueue, while migrating the shared tables are managed
+    private readonly SharedTablesManagement? _shared;
+
     public PostgresManagementClient(
         [FromKeyedServices(NpgsqlDataSourceContainerKey)] NpgsqlDataSource npgsqlDataSource,
         IPostgresConfiguration configuration
@@ -19,10 +22,72 @@ public class PostgresManagementClient
     {
         _npgsqlDataSource = npgsqlDataSource;
         _serializer = configuration.MessageSerializer;
+        if (configuration.StorageLayout != PostgresStorageLayout.TablePerQueue)
+            _shared = new SharedTablesManagement(npgsqlDataSource, _serializer);
     }
+
+    private static SharedTablesManagement.QueueRef Queue(PostgresQueueName name) =>
+        SharedTablesManagement.QueueRef.Queue(name);
+
+    private static SharedTablesManagement.QueueRef Subscription(
+        PostgresQueueName topic,
+        PostgresQueueName name
+    ) => SharedTablesManagement.QueueRef.Subscription(topic, name);
+
+    //Runs on enumeration, like the iterators of the table per queue layout
+    private static async IAsyncEnumerable<T> Yield<T>(Func<Task<List<T>>> items)
+    {
+        foreach (var item in await items().ConfigureAwait(false))
+        {
+            yield return item;
+        }
+    }
+
+    /// <summary>
+    /// Runs VACUUM (ANALYZE) on every table in the knightbus schema, which needs ownership of the
+    /// tables. Autovacuum normally keeps up, this is for after large purges or when it is disabled.
+    /// </summary>
+    public async Task VacuumAsync(CancellationToken ct)
+    {
+        var tables = new List<string>();
+        await using (
+            var list = _npgsqlDataSource.CreateCommand(
+                $"SELECT format('%I.%I', schemaname, tablename) FROM pg_catalog.pg_tables WHERE schemaname = '{SchemaName}'"
+            )
+        )
+        {
+            await using var reader = await list.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                tables.Add(reader.GetString(0));
+            }
+        }
+
+        if (tables.Count == 0)
+            return;
+
+        //VACUUM cannot run in a transaction, so each command is sent on its own
+        await using var vacuum = _npgsqlDataSource.CreateCommand(
+            $"VACUUM (ANALYZE) {string.Join(", ", tables)}"
+        );
+        vacuum.CommandTimeout = 0;
+        await vacuum.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Deletes messages in the shared tables that no queue or subscription has a delivery of.
+    /// Nothing KnightBus does leaves such messages behind, this cleans up after rows deleted by hand.
+    /// </summary>
+    public Task<long> DeleteOrphanedMessagesAsync(CancellationToken ct) =>
+        _shared?.DeleteOrphanedMessagesAsync(ct) ?? Task.FromResult(0L);
 
     public async Task<List<PostgresQueueMetadata>> ListQueues(CancellationToken ct)
     {
+        if (_shared is not null)
+            return await _shared
+                .ListAsync(PostgresSharedTables.QueueKind, PostgresSharedTables.NoTopic, null, ct)
+                .ConfigureAwait(false);
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 SELECT queue_name, created_at
@@ -83,6 +148,11 @@ SELECT COUNT(*) FROM {SchemaName}.{DlQueuePrefix}_{queueMetadata.Name};"
         CancellationToken ct
     )
     {
+        if (_shared is not null)
+            return await _shared
+                .ListAsync(PostgresSharedTables.SubscriptionKind, topic.Value, null, ct)
+                .ConfigureAwait(false);
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 SELECT subscription_name, created_at
@@ -140,11 +210,14 @@ SELECT COUNT(*) FROM {SchemaName}.{DlQueuePrefix}_{topic}_{queueMetadata.Name};"
 
     public async Task<List<PostgresQueueMetadata>> ListTopics(CancellationToken ct)
     {
+        if (_shared is not null)
+            return await _shared.ListTopicsAsync(ct).ConfigureAwait(false);
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 SELECT tablename
 FROM pg_catalog.pg_tables
-WHERE schemaname = '{SchemaName}' AND tablename LIKE '{TopicPrefix}_%';
+WHERE schemaname = '{SchemaName}' AND tablename LIKE '{TopicPrefix}\_%';
 
 "
         );
@@ -165,6 +238,9 @@ WHERE schemaname = '{SchemaName}' AND tablename LIKE '{TopicPrefix}_%';
         CancellationToken ct
     )
     {
+        if (_shared is not null)
+            return await _shared.GetAsync(Queue(queueName), ct).ConfigureAwait(false);
+
         await using var conn = await _npgsqlDataSource
             .OpenConnectionAsync(ct)
             .ConfigureAwait(false);
@@ -224,6 +300,11 @@ WHERE queue_name = ($1);"
         CancellationToken ct
     )
     {
+        if (_shared is not null)
+            return await _shared
+                .GetAsync(Subscription(topic, subscription), ct)
+                .ConfigureAwait(false);
+
         await using var conn = await _npgsqlDataSource
             .OpenConnectionAsync(ct)
             .ConfigureAwait(false);
@@ -265,6 +346,19 @@ WHERE subscription_name = ($1);"
         [EnumeratorCancellation] CancellationToken ct
     )
     {
+        if (_shared is not null)
+        {
+            foreach (
+                var m in await _shared
+                    .PeekActiveAsync(Queue(queueName), count, ct)
+                    .ConfigureAwait(false)
+            )
+            {
+                yield return m;
+            }
+            yield break;
+        }
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 SELECT message_id, enqueued_at, read_count, message, properties
@@ -324,6 +418,19 @@ LIMIT ($1);
         [EnumeratorCancellation] CancellationToken ct
     )
     {
+        if (_shared is not null)
+        {
+            foreach (
+                var m in await _shared
+                    .PeekActiveAsync(Subscription(topic, subscription), count, ct)
+                    .ConfigureAwait(false)
+            )
+            {
+                yield return m;
+            }
+            yield break;
+        }
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 SELECT message_id, enqueued_at, read_count, message, properties
@@ -348,6 +455,9 @@ LIMIT ($1);
         CancellationToken ct
     )
     {
+        if (_shared is not null)
+            return Yield(() => _shared.ReceiveAsync(Queue(queueName), count, ct));
+
         return ExecuteDeleteAsync(ReceiveSql($"{QueuePrefix}_{queueName}"), false, count, ct);
     }
 
@@ -358,6 +468,9 @@ LIMIT ($1);
         CancellationToken ct
     )
     {
+        if (_shared is not null)
+            return Yield(() => _shared.ReceiveAsync(Subscription(topic, subscription), count, ct));
+
         return ExecuteDeleteAsync(
             ReceiveSql($"{SubscriptionPrefix}_{topic}_{subscription}"),
             false,
@@ -427,6 +540,19 @@ FROM deleted_rows;
         [EnumeratorCancellation] CancellationToken ct
     )
     {
+        if (_shared is not null)
+        {
+            foreach (
+                var m in await _shared
+                    .PeekDeadLettersAsync(Queue(queueName), count, ct)
+                    .ConfigureAwait(false)
+            )
+            {
+                yield return m;
+            }
+            yield break;
+        }
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 SELECT message_id, enqueued_at, created_at, message, properties
@@ -452,6 +578,19 @@ LIMIT ($1);
         [EnumeratorCancellation] CancellationToken ct
     )
     {
+        if (_shared is not null)
+        {
+            foreach (
+                var m in await _shared
+                    .PeekDeadLettersAsync(Subscription(topic, subscription), count, ct)
+                    .ConfigureAwait(false)
+            )
+            {
+                yield return m;
+            }
+            yield break;
+        }
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 SELECT message_id, enqueued_at, created_at, message, properties
@@ -476,6 +615,9 @@ LIMIT ($1);
         CancellationToken ct
     )
     {
+        if (_shared is not null)
+            return Yield(() => _shared.ReadDeadLettersAsync(Queue(queueName), count, ct));
+
         return ExecuteDeleteAsync(
             ReadDeadLetterSql($"{DlQueuePrefix}_{queueName}"),
             true,
@@ -491,6 +633,11 @@ LIMIT ($1);
         CancellationToken ct
     )
     {
+        if (_shared is not null)
+            return Yield(() =>
+                _shared.ReadDeadLettersAsync(Subscription(topic, subscription), count, ct)
+            );
+
         return ExecuteDeleteAsync(
             ReadDeadLetterSql($"{DlQueuePrefix}_{topic}_{subscription}"),
             true,
@@ -505,6 +652,11 @@ LIMIT ($1);
         CancellationToken ct
     )
     {
+        if (_shared is not null)
+            return await _shared
+                .RequeueDeadLettersAsync(Queue(queueName), count, ct)
+                .ConfigureAwait(false);
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 WITH deleted_rows AS (
@@ -538,6 +690,11 @@ SELECT COUNT(*) FROM inserted_rows;
         CancellationToken ct
     )
     {
+        if (_shared is not null)
+            return await _shared
+                .RequeueDeadLettersAsync(Subscription(topic, subscription), count, ct)
+                .ConfigureAwait(false);
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 WITH deleted_rows AS (
@@ -566,6 +723,12 @@ SELECT COUNT(*) FROM inserted_rows;
 
     public async Task DeleteQueue(PostgresQueueName queueName, CancellationToken ct)
     {
+        if (_shared is not null)
+        {
+            await _shared.DeleteAsync(Queue(queueName), ct).ConfigureAwait(false);
+            return;
+        }
+
         await using var connection = await _npgsqlDataSource
             .OpenConnectionAsync(ct)
             .ConfigureAwait(false);
@@ -601,6 +764,12 @@ WHERE queue_name = ($1);
         CancellationToken ct
     )
     {
+        if (_shared is not null)
+        {
+            await _shared.DeleteAsync(Subscription(topic, subscription), ct).ConfigureAwait(false);
+            return;
+        }
+
         await using var connection = await _npgsqlDataSource
             .OpenConnectionAsync(ct)
             .ConfigureAwait(false);
@@ -634,6 +803,12 @@ WHERE subscription_name = ($1);
 
     public async Task PurgeDeadLetterQueue(PostgresQueueName queueName)
     {
+        if (_shared is not null)
+        {
+            await _shared.PurgeAsync(Queue(queueName), true, default).ConfigureAwait(false);
+            return;
+        }
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 DELETE FROM {SchemaName}.{DlQueuePrefix}_{queueName};
@@ -644,6 +819,12 @@ DELETE FROM {SchemaName}.{DlQueuePrefix}_{queueName};
 
     public async Task PurgeQueue(PostgresQueueName queueName)
     {
+        if (_shared is not null)
+        {
+            await _shared.PurgeAsync(Queue(queueName), false, default).ConfigureAwait(false);
+            return;
+        }
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 DELETE FROM {SchemaName}.{QueuePrefix}_{queueName};
@@ -658,6 +839,12 @@ DELETE FROM {SchemaName}.{QueuePrefix}_{queueName};
         CancellationToken cancellationToken
     )
     {
+        if (_shared is not null)
+        {
+            await _shared.SendAsync(queueName, [jsonBody], cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
 INSERT INTO {SchemaName}.{QueuePrefix}_{queueName} (visibility_timeout, message)
@@ -676,6 +863,12 @@ VALUES (now(), $1);
         CancellationToken cancellationToken
     )
     {
+        if (_shared is not null)
+        {
+            await _shared.SendAsync(queueName, jsonBodies, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         string sql =
             //lang=postgresql
             $"COPY {SchemaName}.{QueuePrefix}_{queueName} (visibility_timeout, message) FROM STDIN (FORMAT binary)";
