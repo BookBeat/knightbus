@@ -1,5 +1,9 @@
 # KnightBus.PostgreSql Changelog
 
+# 6.1.0
+(minor): `PostgresQueueMetadata` gains `ScheduledMessagesCount`, which the management client fills for
+queues.
+
 # 6.0.0
 (major): Requires `KnightBus.Core` 19.0.0. The receivers implement `IChannelReceiver.StartAsync(stopFetching,
 cancellationToken)` and drain: once fetching stops, the messages being handled finish before they are

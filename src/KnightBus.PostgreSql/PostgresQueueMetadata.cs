@@ -6,4 +6,5 @@ public record PostgresQueueMetadata
     public DateTimeOffset CreatedAt { get; set; }
     public int ActiveMessagesCount { get; set; }
     public int DeadLetterMessagesCount { get; set; }
+    public int ScheduledMessagesCount { get; set; }
 }

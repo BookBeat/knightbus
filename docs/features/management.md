@@ -165,8 +165,8 @@ await sender.CancelScheduledMessage("order-placed", sequenceNumbers[0], ct);
 `CancelScheduledMessage` takes.
 
 Only **Service Bus and PostgreSQL** register an `IQueueMessageSender`; injecting it with only Storage
-Queues or Redis registered fails. `ScheduleMessages` and `CancelScheduledMessage` are Service Bus
-only and throw `NotSupportedException` on PostgreSQL. As with `IQueueManager`, registering two transports makes a
+Queues or Redis registered fails. Both support `ScheduleMessages` and `CancelScheduledMessage` on
+queues. As with `IQueueManager`, registering two transports makes a
 single-instance resolution ambiguous — inject `IEnumerable<IQueueMessageSender>` or the concrete
 manager.
 
@@ -196,12 +196,12 @@ concrete `Dictionary<string, string>`, hence the copy.
 | `List` / `Get` | ✅ | ✅ | ✅ | ✅ |
 | `Peek` | ✅ | ✅ | ✅ | ✅ |
 | `Receive` | ✅ | ✅ | ✅ | ✅ |
-| `PeekScheduled` | ✅ | — | — | — |
+| `PeekScheduled` | ✅ | — | ✅ (queues) | — |
 | `PeekDeadLetter` / `ReadDeadLetter` | ✅ | ✅ | ✅ | ✅ |
 | `MoveDeadLetters` | ✅ | ✅ | ✅ | ✅ |
 | `Delete` | ✅ | ✅ | ✅ | ✅ |
 | `IQueueMessageSender` | ✅ | — | ✅ | — |
-| `ScheduleMessages` / `CancelScheduledMessage` | ✅ | — | — | — |
+| `ScheduleMessages` / `CancelScheduledMessage` | ✅ | — | ✅ (queues) | — |
 | Topics and subscriptions | ✅ | n/a | ✅ | n/a |
 
 Topic managers are metadata-only: `List` and `Get` enumerate subscriptions, and the message

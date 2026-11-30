@@ -176,9 +176,13 @@ services.UsePostgresManagement(connectionString);
 There is also `UsePostgresManagementWithAzureManagedIdentity` in
 `KnightBus.PostgreSql.Management.Extensions.Azure`.
 
-`PeekScheduled`, `ScheduleMessages` and `CancelScheduledMessage` throw `NotSupportedException`. Dead
-letter rows carry no delivery count, so `DeliveryCount` always reads `0` for them; the failure reason
-is available as the `error_message` property.
+On queues, `ScheduleMessages`, `PeekScheduled` and `CancelScheduledMessage` work on messages written
+for later delivery that no consumer has read yet, including those sent with `ScheduleAsync`. The
+message id is the sequence number. `Peek` and the active count leave scheduled messages out; a
+message a consumer holds has been read, so it stays in both. Subscriptions throw
+`NotSupportedException` from `PeekScheduled`. Dead letter rows carry no delivery count, so
+`DeliveryCount` always reads `0` for them; the failure reason is available as the `error_message`
+property.
 
 ## Serialization
 

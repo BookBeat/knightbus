@@ -243,8 +243,9 @@ them to the topic, and so to every subscription, unless the subscription
 services.AddServiceBusManagement(connectionString);
 ```
 
-This is also the only transport supporting `PeekScheduled` (inspecting deferred messages before
-delivery), `ScheduleMessages` and `CancelScheduledMessage` through the management API.
+The management API can also schedule messages (`ScheduleMessages`), inspect them before delivery
+(`PeekScheduled`) and cancel them (`CancelScheduledMessage`). PostgreSQL is the only other transport
+that supports these, on queues only.
 
 ## Attachments
 
