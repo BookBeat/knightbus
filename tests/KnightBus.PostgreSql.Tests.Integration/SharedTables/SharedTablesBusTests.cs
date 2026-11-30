@@ -313,6 +313,54 @@ public class SharedTablesBusTests
     }
 
     [Test]
+    public async Task Should_requeue_a_dead_letter_to_its_own_subscription_only()
+    {
+        var third = new SharedEventSubscription("third");
+        await PostgresSharedTables.InitSubscription(Topic, Name(third), PostgresSetup.DataSource);
+        await _bus.PublishAsync(new SharedEvent("once"), default);
+        var firstClient = SubscriptionClient(First);
+        var secondClient = SubscriptionClient(Second);
+        var thirdClient = SubscriptionClient(third);
+        //First dead letters it, second completes it and third dead letters it too
+        await firstClient.DeadLetterMessageAsync(
+            await firstClient.GetMessagesAsync(1, TimeSpan.FromSeconds(10), default).SingleAsync()
+        );
+        await secondClient.CompleteAsync(
+            await secondClient.GetMessagesAsync(1, TimeSpan.FromSeconds(10), default).SingleAsync()
+        );
+        await thirdClient.DeadLetterMessageAsync(
+            await thirdClient.GetMessagesAsync(1, TimeSpan.FromSeconds(10), default).SingleAsync()
+        );
+
+        var moved = await new Management.PostgresSubscriptionManager(
+            Topic,
+            Shared.ManagementClient(),
+            Shared.Configuration()
+        ).MoveDeadLetters(First.Name, 10, default);
+
+        moved.Should().Be(1);
+        (await firstClient.GetMessagesAsync(10, TimeSpan.FromSeconds(10), default).SingleAsync())
+            .Message.Value.Should()
+            .Be("once");
+        (await secondClient.GetMessagesAsync(10, TimeSpan.FromSeconds(10), default).ToListAsync())
+            .Should()
+            .BeEmpty();
+        (await thirdClient.GetMessagesAsync(10, TimeSpan.FromSeconds(10), default).ToListAsync())
+            .Should()
+            .BeEmpty();
+        (await thirdClient.PeekDeadLetterMessagesAsync(10, default).ToListAsync())
+            .Should()
+            .ContainSingle();
+        var management = Shared.ManagementClient();
+        (await management.GetSubscription(Topic, Name(Second), default))
+            .ActiveMessagesCount.Should()
+            .Be(0);
+        (await management.GetSubscription(Topic, Name(third), default))
+            .DeadLetterMessagesCount.Should()
+            .Be(1);
+    }
+
+    [Test]
     public async Task Should_store_nothing_when_publishing_to_a_topic_without_subscriptions()
     {
         await CleanUp();
