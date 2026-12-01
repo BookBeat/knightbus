@@ -1,5 +1,36 @@
 # CHANGELOG
 
+# 2026-11-30
+
+### Schedule messages through the management API
+`IQueueMessageSender` could cancel a scheduled message but not schedule one, so a tool built on the
+management API had to reach for the transport's own client to send a message for later delivery.
+`ScheduleMessages` schedules raw JSON messages for a given time and returns their sequence numbers,
+which `CancelScheduledMessage` takes. Service Bus and PostgreSQL queues support it.
+
+PostgreSQL queues also gain `PeekScheduled`, `CancelScheduledMessage` and a scheduled count. A
+scheduled message there is one written for later delivery that no consumer has read yet, which
+includes messages sent with `PostgresBus.ScheduleAsync`. `Peek` and the active count leave those
+messages out, as they do on Service Bus; until now both included them.
+
+### KnightBus.Core.Management 19.2.0
+* Added `ScheduleMessages` to `IQueueMessageSender`. The interface member has a default
+  implementation that throws `NotSupportedException`, so existing senders keep compiling
+### KnightBus.Azure.ServiceBus.Management 5.2.0
+* `ServiceBusQueueManager` implements `ScheduleMessages`, sending each body as `application/json` like
+  `SendMessages`
+### KnightBus.PostgreSql.Management 6.1.0
+* `PostgresQueueManager` implements `ScheduleMessages`, `PeekScheduled` and `CancelScheduledMessage`
+  for queues, and reports `ScheduledMessageCount`. The message id is the sequence number.
+  `CancelScheduledMessage` throws `InvalidOperationException` when the message is no longer scheduled
+* `Peek` and `ActiveMessageCount` on a queue no longer include scheduled messages
+* Added `ScheduleMessagesAsync`, `PeekScheduledMessagesAsync` and `CancelScheduledMessageAsync` to
+  `PostgresManagementClient`
+### KnightBus.PostgreSql.Management.Extensions.Azure 5.1.0
+* Bump version to pick up `KnightBus.PostgreSql.Management` 6.1.0
+### KnightBus.PostgreSql 6.1.0
+* Added `ScheduledMessagesCount` to `PostgresQueueMetadata`
+
 # 2026-11-16
 
 ### Forward subscriptions to queues on Azure Service Bus

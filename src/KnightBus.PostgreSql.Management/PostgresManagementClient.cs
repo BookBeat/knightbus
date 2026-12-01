@@ -9,6 +9,10 @@ namespace KnightBus.PostgreSql.Management;
 
 public class PostgresManagementClient
 {
+    // A message written for later delivery has a visibility timeout in the future and has never been
+    // read. A message a consumer holds also has one in the future, but has been read.
+    private const string IsScheduled = "read_count = 0 AND visibility_timeout > clock_timestamp()";
+
     private readonly NpgsqlDataSource _npgsqlDataSource;
     private readonly IMessageSerializer _serializer;
 
@@ -52,10 +56,7 @@ FROM {SchemaName}.metadata;
             {
                 BatchCommands =
                 {
-                    new NpgsqlBatchCommand(
-                        $@"
-SELECT COUNT(*) FROM {SchemaName}.{QueuePrefix}_{queueMetadata.Name};"
-                    ),
+                    new NpgsqlBatchCommand(QueueCountsSql(queueMetadata.Name)),
                     new NpgsqlBatchCommand(
                         $@"
 SELECT COUNT(*) FROM {SchemaName}.{DlQueuePrefix}_{queueMetadata.Name};"
@@ -68,6 +69,7 @@ SELECT COUNT(*) FROM {SchemaName}.{DlQueuePrefix}_{queueMetadata.Name};"
             await using var batchReader = await batch.ExecuteReaderAsync(ct).ConfigureAwait(false);
             await batchReader.ReadAsync(ct);
             queueMetadata.ActiveMessagesCount = batchReader.GetInt32(0);
+            queueMetadata.ScheduledMessagesCount = batchReader.GetInt32(1);
             await batchReader.NextResultAsync(ct);
             await batchReader.ReadAsync(ct);
             queueMetadata.DeadLetterMessagesCount = batchReader.GetInt32(0);
@@ -77,6 +79,14 @@ SELECT COUNT(*) FROM {SchemaName}.{DlQueuePrefix}_{queueMetadata.Name};"
 
         return queueMetas;
     }
+
+    // queueName must be a name PostgresQueueName accepted, as every queue KnightBus created was
+    private static string QueueCountsSql(string queueName) =>
+        $@"
+SELECT
+    COUNT(*) FILTER (WHERE NOT ({IsScheduled})),
+    COUNT(*) FILTER (WHERE {IsScheduled})
+FROM {SchemaName}.{QueuePrefix}_{queueName};";
 
     public async Task<List<PostgresQueueMetadata>> ListSubscriptions(
         PostgresQueueName topic,
@@ -172,10 +182,7 @@ WHERE schemaname = '{SchemaName}' AND tablename LIKE '{TopicPrefix}_%';
         {
             BatchCommands =
             {
-                new NpgsqlBatchCommand(
-                    $@"
-SELECT COUNT(*) FROM {SchemaName}.{QueuePrefix}_{queueName};"
-                ),
+                new NpgsqlBatchCommand(QueueCountsSql(queueName.Value)),
                 new NpgsqlBatchCommand(
                     $@"
 SELECT COUNT(*) FROM {SchemaName}.{DlQueuePrefix}_{queueName};"
@@ -209,6 +216,9 @@ WHERE queue_name = ($1);"
         var queueMeta = new PostgresQueueMetadata { Name = queueName.Value };
         await reader.ReadAsync(ct);
         queueMeta.ActiveMessagesCount = reader.GetInt32(0);
+        // Subscriptions count only their messages; queues also count the scheduled ones.
+        if (reader.FieldCount > 1)
+            queueMeta.ScheduledMessagesCount = reader.GetInt32(1);
         await reader.NextResultAsync(ct);
         await reader.ReadAsync(ct);
         queueMeta.DeadLetterMessagesCount = reader.GetInt32(0);
@@ -269,6 +279,7 @@ WHERE subscription_name = ($1);"
             @$"
 SELECT message_id, enqueued_at, read_count, message, properties
 FROM {SchemaName}.{QueuePrefix}_{queueName}
+WHERE NOT ({IsScheduled})
 ORDER BY message_id ASC
 LIMIT ($1);
 "
@@ -281,6 +292,106 @@ LIMIT ($1);
         {
             yield return p;
         }
+    }
+
+    public async IAsyncEnumerable<PostgresScheduledMessage> PeekScheduledMessagesAsync(
+        PostgresQueueName queueName,
+        int count,
+        [EnumeratorCancellation] CancellationToken ct
+    )
+    {
+        await using var command = _npgsqlDataSource.CreateCommand(
+            @$"
+SELECT message_id, enqueued_at, read_count, message, properties, visibility_timeout
+FROM {SchemaName}.{QueuePrefix}_{queueName}
+WHERE {IsScheduled}
+ORDER BY message_id ASC
+LIMIT ($1);
+"
+        );
+
+        command.Parameters.Add(new NpgsqlParameter<int> { TypedValue = count });
+
+        await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        var visibilityTimeoutOrdinal = reader.GetOrdinal("visibility_timeout");
+        // ReadMessages yields each message while the reader is still on its row.
+        await foreach (var message in ReadMessages(reader, false, ct))
+        {
+            yield return new PostgresScheduledMessage(
+                message,
+                reader.GetFieldValue<DateTimeOffset>(visibilityTimeoutOrdinal)
+            );
+        }
+    }
+
+    /// <summary>
+    /// Writes one message per body, delivered from <paramref name="scheduledEnqueueTime"/>, and
+    /// returns their message ids in body order.
+    /// </summary>
+    public async Task<IReadOnlyList<long>> ScheduleMessagesAsync(
+        PostgresQueueName queueName,
+        IEnumerable<string> jsonBodies,
+        DateTimeOffset scheduledEnqueueTime,
+        CancellationToken ct
+    )
+    {
+        // Ids are generated in insertion order, which follows the bodies, so sorting the ids
+        // returns them in body order.
+        await using var command = _npgsqlDataSource.CreateCommand(
+            @$"
+WITH inserted AS (
+    INSERT INTO {SchemaName}.{QueuePrefix}_{queueName} (visibility_timeout, message)
+    SELECT ($1), body
+    FROM unnest(($2)::jsonb[]) WITH ORDINALITY AS bodies(body, position)
+    ORDER BY position
+    RETURNING message_id
+)
+SELECT message_id FROM inserted ORDER BY message_id;
+"
+        );
+        // Npgsql writes timestamptz only from UTC values.
+        command.Parameters.Add(
+            new NpgsqlParameter<DateTimeOffset>
+            {
+                TypedValue = scheduledEnqueueTime.ToUniversalTime(),
+            }
+        );
+        command.Parameters.Add(
+            new NpgsqlParameter
+            {
+                Value = jsonBodies.ToArray(),
+                NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Jsonb,
+            }
+        );
+
+        var messageIds = new List<long>();
+        await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            messageIds.Add(reader.GetInt64(0));
+        }
+
+        return messageIds;
+    }
+
+    /// <summary>
+    /// Deletes a scheduled message. Returns false when the queue has no scheduled message with that
+    /// id, for example because it has become due.
+    /// </summary>
+    public async Task<bool> CancelScheduledMessageAsync(
+        PostgresQueueName queueName,
+        long messageId,
+        CancellationToken ct
+    )
+    {
+        await using var command = _npgsqlDataSource.CreateCommand(
+            @$"
+DELETE FROM {SchemaName}.{QueuePrefix}_{queueName}
+WHERE message_id = ($1) AND {IsScheduled};
+"
+        );
+        command.Parameters.Add(new NpgsqlParameter<long> { TypedValue = messageId });
+        return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) > 0;
     }
 
     private async IAsyncEnumerable<PostgresMessage<DictionaryMessage>> ReadMessages(

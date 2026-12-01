@@ -78,6 +78,37 @@ public class ServiceBusQueueManagerTests
     }
 
     [Test]
+    public async Task Should_schedule_messages_and_return_their_sequence_numbers()
+    {
+        //arrange
+        var deliverAt = DateTimeOffset.UtcNow.AddMinutes(5);
+
+        //act
+        var sequenceNumbers = await _queueManager.ScheduleMessages(
+            Queue,
+            ["{\"n\":1}", "{\"n\":2}"],
+            deliverAt,
+            CancellationToken.None
+        );
+
+        //assert
+        (await _queueManager.Peek(Queue, 10, CancellationToken.None))
+            .Should()
+            .BeEmpty();
+        var scheduled = await _queueManager.PeekScheduled(Queue, 10, CancellationToken.None);
+        scheduled.Select(m => m.Body).Should().Equal("{\"n\":1}", "{\"n\":2}");
+        scheduled
+            .Select(m => m.SequenceNumber)
+            .Should()
+            .Equal(sequenceNumbers.Select(n => (long?)n));
+        scheduled
+            .Should()
+            .AllSatisfy(m =>
+                m.ScheduledTime.Should().BeCloseTo(deliverAt, TimeSpan.FromSeconds(1))
+            );
+    }
+
+    [Test]
     public async Task Should_cancel_a_scheduled_message()
     {
         //arrange

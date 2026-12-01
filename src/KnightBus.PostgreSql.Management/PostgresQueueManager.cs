@@ -24,6 +24,7 @@ public class PostgresQueueManager : IQueueManager, IQueueMessageSender
         {
             ActiveMessageCount = q.ActiveMessagesCount,
             DeadLetterMessageCount = q.DeadLetterMessagesCount,
+            ScheduledMessageCount = q.ScheduledMessagesCount,
         });
     }
 
@@ -34,6 +35,7 @@ public class PostgresQueueManager : IQueueManager, IQueueMessageSender
         {
             ActiveMessageCount = queue.ActiveMessagesCount,
             DeadLetterMessageCount = queue.DeadLetterMessagesCount,
+            ScheduledMessageCount = queue.ScheduledMessagesCount,
             CreatedAt = queue.CreatedAt,
         };
     }
@@ -73,13 +75,19 @@ public class PostgresQueueManager : IQueueManager, IQueueMessageSender
         return await messages.ToQueueMessages(_messageSerializer).ConfigureAwait(false);
     }
 
-    public Task<IReadOnlyList<QueueMessage>> PeekScheduled(
+    public async Task<IReadOnlyList<QueueMessage>> PeekScheduled(
         string name,
         int count,
         CancellationToken ct
     )
     {
-        throw new NotSupportedException();
+        var messages = _managementClient.PeekScheduledMessagesAsync(
+            PostgresQueueName.Create(name),
+            count,
+            ct
+        );
+
+        return await messages.ToQueueMessages(_messageSerializer).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<QueueMessage>> PeekDeadLetter(
@@ -144,13 +152,41 @@ public class PostgresQueueManager : IQueueManager, IQueueMessageSender
         );
     }
 
-    public Task CancelScheduledMessage(
+    public Task<IReadOnlyList<long>> ScheduleMessages(
+        string path,
+        IEnumerable<string> jsonBodies,
+        DateTimeOffset scheduledEnqueueTime,
+        CancellationToken cancellationToken
+    )
+    {
+        return _managementClient.ScheduleMessagesAsync(
+            PostgresQueueName.Create(path),
+            jsonBodies,
+            scheduledEnqueueTime,
+            cancellationToken
+        );
+    }
+
+    public async Task CancelScheduledMessage(
         string path,
         long sequenceNumber,
         CancellationToken cancellationToken
     )
     {
-        throw new NotSupportedException();
+        var cancelled = await _managementClient
+            .CancelScheduledMessageAsync(
+                PostgresQueueName.Create(path),
+                sequenceNumber,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+
+        if (!cancelled)
+        {
+            throw new InvalidOperationException(
+                $"Queue '{path}' has no scheduled message {sequenceNumber}. It may be due already or cancelled."
+            );
+        }
     }
 
     public QueueType QueueType => QueueType.Queue;
