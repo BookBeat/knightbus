@@ -335,13 +335,18 @@ LIMIT ($1);
         CancellationToken ct
     )
     {
+        // Ids are generated in insertion order, which follows the bodies, so sorting the ids
+        // returns them in body order.
         await using var command = _npgsqlDataSource.CreateCommand(
             @$"
-INSERT INTO {SchemaName}.{QueuePrefix}_{queueName} (visibility_timeout, message)
-SELECT ($1), body
-FROM unnest(($2)::jsonb[]) WITH ORDINALITY AS bodies(body, position)
-ORDER BY position
-RETURNING message_id;
+WITH inserted AS (
+    INSERT INTO {SchemaName}.{QueuePrefix}_{queueName} (visibility_timeout, message)
+    SELECT ($1), body
+    FROM unnest(($2)::jsonb[]) WITH ORDINALITY AS bodies(body, position)
+    ORDER BY position
+    RETURNING message_id
+)
+SELECT message_id FROM inserted ORDER BY message_id;
 "
         );
         // Npgsql writes timestamptz only from UTC values.
@@ -366,8 +371,6 @@ RETURNING message_id;
             messageIds.Add(reader.GetInt64(0));
         }
 
-        // Ids are generated in insertion order, which follows the bodies.
-        messageIds.Sort();
         return messageIds;
     }
 
