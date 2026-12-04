@@ -72,6 +72,53 @@ public class SubscriptionForwardingTests
     }
 
     [Test]
+    public async Task Should_point_a_forwarded_subscription_back_at_itself()
+    {
+        //arrange
+        await Ensure(Subscription, Queue);
+
+        //act
+        var previous = await Disable(Subscription);
+
+        //assert
+        previous.Should().Be(Queue);
+        var properties = await _admin.GetSubscriptionAsync(Topic, Subscription);
+        ServiceBusEntityName.FromForwardTo(properties.Value.ForwardTo).Should().BeNull();
+    }
+
+    [Test]
+    public async Task Should_do_nothing_when_the_subscription_does_not_forward()
+    {
+        //act
+        var previous = await Disable(Subscription);
+
+        //assert
+        previous.Should().BeNull();
+        var properties = await _admin.GetSubscriptionAsync(Topic, Subscription);
+        ServiceBusEntityName.FromForwardTo(properties.Value.ForwardTo).Should().BeNull();
+    }
+
+    [Test]
+    public async Task Should_deliver_published_events_to_the_subscription_again_once_forwarding_stops()
+    {
+        //arrange: a subscription an earlier run pointed at a queue
+        await Ensure(Subscription, Queue);
+        await Disable(Subscription);
+        await using var sender = _client.CreateSender(Topic);
+
+        //act
+        await sender.SendMessageAsync(new ServiceBusMessage("{\"n\":3}"));
+
+        //assert
+        await using var subscriptionReceiver = _client.CreateReceiver(Topic, Subscription);
+        var received = await EmulatorEntities.Eventually(
+            () => subscriptionReceiver.PeekMessagesAsync(10),
+            m => m.Count > 0
+        );
+        received.Select(m => m.Body.ToString()).Should().Equal("{\"n\":3}");
+    }
+
+    [Test]
     public async Task Should_deliver_published_events_to_the_queue_and_still_to_other_subscriptions()
     {
         //arrange
@@ -221,6 +268,15 @@ public class SubscriptionForwardingTests
             subscription,
             queue,
             new ServiceBusCreationOptions(),
+            NullLogger.Instance,
+            CancellationToken.None
+        );
+
+    private Task<string?> Disable(string subscription) =>
+        SubscriptionForwarding.DisableAsync(
+            _admin,
+            Topic,
+            subscription,
             NullLogger.Instance,
             CancellationToken.None
         );

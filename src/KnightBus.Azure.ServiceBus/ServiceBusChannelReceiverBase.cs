@@ -17,6 +17,7 @@ internal abstract class ServiceBusChannelReceiverBase<T> : IChannelReceiver
     private readonly IMessageSerializer _serializer;
     protected readonly ILogger Log;
     private int _deadLetterLimit;
+    private int _stopped;
 
     protected readonly IServiceBusConfiguration Configuration;
     protected readonly IClientFactory ClientFactory;
@@ -55,7 +56,8 @@ internal abstract class ServiceBusChannelReceiverBase<T> : IChannelReceiver
         //one start only ever use that start's client and token, never those of a later one
         var client = await CreateClient(cancellationToken).ConfigureAwait(false);
         client.ProcessMessageAsync += arg => ClientOnProcessMessageAsync(arg, cancellationToken);
-        client.ProcessErrorAsync += arg => ClientOnProcessErrorAsync(arg, cancellationToken);
+        client.ProcessErrorAsync += arg =>
+            ClientOnProcessErrorAsync(arg, client, cancellationToken);
         await client.StartProcessingAsync(cancellationToken).ConfigureAwait(false);
 
         //Stopping the processor ends receiving and lets the running handlers finish
@@ -93,6 +95,7 @@ internal abstract class ServiceBusChannelReceiverBase<T> : IChannelReceiver
 
     private async Task ClientOnProcessErrorAsync(
         ProcessErrorEventArgs arg,
+        ServiceBusProcessor client,
         CancellationToken cancellationToken
     )
     {
@@ -106,7 +109,23 @@ internal abstract class ServiceBusChannelReceiverBase<T> : IChannelReceiver
             Log.LogInformation($"{typeof(T).Name} not found. Creating.");
             await CreateMessagingEntity(cancellationToken).ConfigureAwait(false);
         }
-        else if (!(arg.Exception is OperationCanceledException))
+        else if (arg.Exception is OperationCanceledException) { }
+        else if (ReceiveErrors.IsTerminal(arg))
+        {
+            //The SDK retries a failing receive for as long as the processor runs, so one that
+            //cannot succeed fills the log until someone notices. Stop and say so once instead
+            if (Interlocked.Exchange(ref _stopped, 1) == 0)
+            {
+                Log.LogCritical(
+                    arg.Exception,
+                    "Stopped receiving {MessageType} from {EntityPath}. Trying again cannot resolve this error, so the receiver is stopped until the host restarts",
+                    typeof(T).Name,
+                    arg.EntityPath
+                );
+                await StopProcessingAsync(client).ConfigureAwait(false);
+            }
+        }
+        else
             Log.LogError(arg.Exception, $"{typeof(T).Name}");
     }
 

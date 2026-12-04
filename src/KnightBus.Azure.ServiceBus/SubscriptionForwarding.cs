@@ -123,6 +123,53 @@ internal static class SubscriptionForwarding
         );
     }
 
+    /// <summary>
+    /// Points a subscription that is no longer forwarded back at itself, so a receiver can attach
+    /// to it again. Service Bus refuses a receiver on a subscription with auto-forwarding enabled,
+    /// and turning forwarding off in code does not clear what an earlier run wrote, so the two have
+    /// to be reconciled before reading.
+    /// </summary>
+    /// <returns>The queue it forwarded to, or null when it was not forwarding.</returns>
+    public static async Task<string?> DisableAsync(
+        ServiceBusAdministrationClient admin,
+        string topic,
+        string subscription,
+        ILogger log,
+        CancellationToken cancellationToken
+    )
+    {
+        SubscriptionProperties existing;
+        try
+        {
+            existing = (
+                await admin
+                    .GetSubscriptionAsync(topic, subscription, cancellationToken)
+                    .ConfigureAwait(false)
+            ).Value;
+        }
+        catch (ServiceBusException e)
+            when (e.Reason == ServiceBusFailureReason.MessagingEntityNotFound)
+        {
+            //CreateMessagingEntity makes it without forwarding
+            return null;
+        }
+
+        var current = ServiceBusEntityName.FromForwardTo(existing.ForwardTo);
+        if (current is null)
+            return null;
+
+        existing.ForwardTo = null;
+        await admin.UpdateSubscriptionAsync(existing, cancellationToken).ConfigureAwait(false);
+        log.LogWarning(
+            "Subscription {TopicName} {SubscriptionName} no longer forwards to queue {QueueName} and is now read directly. "
+                + "Messages already on that queue are not read by this subscriber, so drain it before deleting it",
+            topic,
+            subscription,
+            current
+        );
+        return current;
+    }
+
     private static async Task IgnoreAlreadyExists<T>(Task<T> create)
     {
         try
