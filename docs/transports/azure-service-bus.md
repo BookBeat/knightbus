@@ -206,13 +206,17 @@ that subscriber:
 - **Rolling deploys.** As soon as the first new instance starts, the subscription forwards to the
   queue. Old instances still reading the subscription get nothing more until they are replaced.
   Nothing is lost: the messages wait on the queue.
-- **Rolling back.** A host without forwarding reads the subscription, which still forwards to the
-  queue, so it receives nothing. Turning the setting off does **not** undo the forwarding. To go
-  back, keep one forwarding instance running, clear the subscription's *Forward to* in Azure, and
-  roll back the other instances, which then read the subscription again. Once the forwarding
-  instance has emptied the queue, stop it. It only points the subscription at the queue when it
-  starts, so it must not restart in between. Re-sending the queue's messages to the topic instead
-  delivers them to every subscription again.
+- **Rolling back.** A host that no longer forwards a subscription clears its *Forward to* when the
+  receiver starts, reads the subscription again, and logs a warning naming the queue it used to
+  forward to. Nothing reads what is already on that queue once the last forwarding instance is
+  gone, so drain it before deleting it: keep one forwarding instance running until it is empty, or
+  re-send its messages, which through the topic reach every subscription again. While the rollout
+  is in progress the two versions disagree — an instance that still forwards points the
+  subscription at the queue when it starts, and one that does not clears it again — so expect
+  messages in both places until the old instances are gone.
+- **Manage rights.** Clearing *Forward to* needs them. A host without them reads the subscription
+  as it did before, and if the subscription does still forward, Service Bus refuses the receiver;
+  that receiver then stops and reports it once at critical level rather than retrying in a loop.
 - **Old dead letters.** Dead letters from before the switch stay on the subscription. The
   management API's `MoveDeadLetters` sends them to the forwarding queue, not to the topic, so they
   still reach only this subscriber.

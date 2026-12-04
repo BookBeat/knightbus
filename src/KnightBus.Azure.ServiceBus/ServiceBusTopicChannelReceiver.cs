@@ -1,4 +1,5 @@
-﻿using System.Threading;
+﻿using System;
+using System.Threading;
 using System.Threading.Tasks;
 using Azure.Messaging.ServiceBus;
 using Azure.Messaging.ServiceBus.Administration;
@@ -16,6 +17,7 @@ internal class ServiceBusTopicChannelReceiver<T>
     private readonly IEventSubscription<T> _subscription;
     private readonly string? _forwardingQueue;
     private bool _forwardingEnsured;
+    private bool _forwardingReconciled;
 
     public ServiceBusTopicChannelReceiver(
         IProcessingSettings settings,
@@ -50,6 +52,13 @@ internal class ServiceBusTopicChannelReceiver<T>
 
         if (_forwardingQueue is null)
         {
+            //Turning forwarding off in code does not clear what an earlier run wrote, and Service
+            //Bus refuses a receiver while a subscription forwards, so reconcile it before reading
+            if (!_forwardingReconciled)
+            {
+                await StopForwarding(cancellationToken).ConfigureAwait(false);
+                _forwardingReconciled = true;
+            }
             return await ClientFactory
                 .GetReceiverClient<T, IEventSubscription<T>>(_subscription, options)
                 .ConfigureAwait(false);
@@ -65,6 +74,34 @@ internal class ServiceBusTopicChannelReceiver<T>
         return await ClientFactory
             .GetReceiverClient(_forwardingQueue, options)
             .ConfigureAwait(false);
+    }
+
+    private async Task StopForwarding(CancellationToken cancellationToken)
+    {
+        var topicName = AutoMessageMapper.GetQueueName<T>();
+        try
+        {
+            await SubscriptionForwarding
+                .DisableAsync(
+                    ManagementClient,
+                    topicName,
+                    _subscription.Name,
+                    Log,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            //Best effort, so a host without management rights reads the subscription as it did
+            //before. One that does forward fails loudly when the receiver attaches instead
+            Log.LogDebug(
+                e,
+                "Could not check whether subscription {TopicName} {SubscriptionName} forwards to a queue",
+                topicName,
+                _subscription.Name
+            );
+        }
     }
 
     private async Task EnsureForwarding(string queue, CancellationToken cancellationToken)

@@ -1,5 +1,33 @@
 # CHANGELOG
 
+# 2026-12-04
+
+### Turning subscription forwarding off puts the subscription back
+Forwarding could be turned on but not off. `SubscriptionForwarding` wrote `ForwardTo` onto a
+subscription and nothing ever cleared it, so a subscription that stopped forwarding — by removing
+`IServiceBusForwardingSubscription`, by setting `ForwardToQueue` to false, or by turning the host
+setting off — kept forwarding in Service Bus while the host went back to reading the subscription
+directly. Service Bus refuses a receiver on a subscription that forwards, so the receiver could
+never attach, and the documented per-subscription override only worked in one direction.
+
+A host that does not forward a subscription now clears `ForwardTo` before reading it, and logs a
+warning naming the queue it used to forward to, because messages left on that queue are no longer
+read by anyone. Clearing it needs manage rights; a host without them reads the subscription as it
+did before.
+
+### A receive error that cannot succeed stops the receiver
+`ServiceBusProcessor` raises a failing receive again and again for as long as it runs, and the host
+logged every one of them, so a receiver that could never attach produced errors at several hundred
+a second for as long as nobody noticed. An error on the receive path that trying again cannot
+resolve — an `InvalidOperationException`, such as a receiver on a forwarding subscription or on a
+session enabled entity — now stops that receiver and is reported once as critical. Transport
+problems arrive as `ServiceBusException` and keep retrying as before.
+
+### KnightBus.Azure.ServiceBus 25.2.0
+* A subscription the host does not forward has its `ForwardTo` cleared before the receiver attaches
+* A non-retryable error on the receive path stops the receiver and logs once at critical level
+  instead of failing in a loop
+
 # 2026-11-30
 
 ### Schedule messages through the management API
