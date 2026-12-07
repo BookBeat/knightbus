@@ -47,7 +47,7 @@ public class ServiceBusTopicManager : IQueueManager, IAsyncDisposable
 
     public Task Delete(string path, CancellationToken ct)
     {
-        throw new NotImplementedException();
+        return _adminClient.DeleteTopicAsync(path, ct);
     }
 
     public Task<IReadOnlyList<QueueMessage>> Receive(

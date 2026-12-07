@@ -1,5 +1,10 @@
 # CHANGELOG
 
+# 2026-12-07
+
+### KnightBus.Azure.ServiceBus.Management 5.3.0
+* `ServiceBusTopicManager.Delete` deletes the topic, and with it its subscriptions.
+
 # 2026-11-30
 
 ### Schedule messages through the management API
