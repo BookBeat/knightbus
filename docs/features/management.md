@@ -205,4 +205,5 @@ concrete `Dictionary<string, string>`, hence the copy.
 | Topics and subscriptions | ✅ | n/a | ✅ | n/a |
 
 Topic managers are metadata-only: `List` and `Get` enumerate subscriptions, and the message
-operations throw. Operate on the subscription managers instead. NATS has no management support at all.
+operations throw. Operate on the subscription managers instead. On Service Bus, `Delete` deletes the
+topic along with its subscriptions. NATS has no management support at all.
